@@ -761,7 +761,7 @@ def main() -> int:
     # （CI run 46247604554 真实编译错：AVMediaSelectionGroup 无 selectedOption；
     #  本地门禁若不钉死读法，这种错误只有 xcodebuild 才抓得到）
     with_patch(
-        """           let selected = item.currentMediaSelection?.selectedMediaOption(in: group),""",
+        """           let selected = item.currentMediaSelection.selectedMediaOption(in: group),""",
         """           let selected = group.selectedOption,""",
         "D21 选中轨用 group.selectedOption（假成员，编译就炸）",
         "选中轨从 AVPlayerItem.currentMediaSelection 读",
