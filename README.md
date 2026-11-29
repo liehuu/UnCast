@@ -332,8 +332,8 @@ if capturesKeys && !wasCapturing {
 
 ### 为什么这一版值得信
 
-`scripts/verify_player.py` 有 **143 条**断言，`scripts/verify_player_injection.py`
-逐条注入破坏（**52 项变异 + 1 项 plist 格式**），确认每条断言真的能失败。
+`scripts/verify_player.py` 有 **144 条**断言，`scripts/verify_player_injection.py`
+逐条注入破坏（**53 项变异 + 1 项 plist 格式**），确认每条断言真的能失败。
 其中 4 条是 v1.0.0 那批「假 PASS」的教训：
 
 | 变异 | 旧断言为什么抓不住 | 新判据 |
@@ -396,6 +396,15 @@ v1.0.5 加倍速/音轨与修「设置页文字重叠」时又攒了三条（**�
 CircleButton，`Control` 枚举的 `.rewind` / `.forward` 一并删除。**遥控器
 左右键的连按累进 seek 保留**（那是另一条交互路径，`seekSteps` 档位表仍在
 `seek(_:)` 里单点定义）。门禁有一条判据专门盯住按钮行不许把 ±15 加回来。
+
+**一个只有编译期才抓得到的错**：第一版 CI 在 Build 步骤挂了一次 ——
+`AVMediaSelectionGroup` 上根本没有 `selectedOption` 成员（我凭印象写的），
+正确读法是从 `AVPlayerItem.currentMediaSelection` 再
+`selectedMediaOption(in:)` 取。这类「不存在的 API」本地门禁一个字都查不出
+（`check_tvos_api.py` 的黑名单只拦 iOS-only API，拦不住幻觉成员），本来就是
+xcodebuild 的职责。补法是加一条 tripwire 断言：选中轨必须出现
+`currentMediaSelection`，且不得出现 `.selectedOption(` 的假成员写法；
+对应变异 D21 把正确行改回 `group.selectedOption`，确认断言会红。
 
 **顺手修的 bug：设置页文字与首页文字重叠**。用户报「点击设置后，出来的
 设置页面与进入应用的页面文字重叠」。根因不在文字，在**背景**：tvOS 的

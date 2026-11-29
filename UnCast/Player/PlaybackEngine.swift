@@ -363,7 +363,11 @@ final class PlaybackEngine: ObservableObject {
         audioSelectionGroup = group
         audioTrackCount = group?.options.count ?? 0
         // 默认跟随片源当前选中轨；片源没显式选过就停在 -1（"默认"）
-        if let group, let selected = group.selectedOption,
+        // 注意：AVMediaSelectionGroup 上没有 selectedOption 成员 ——
+        // 当前选中轨要从 AVPlayerItem.currentMediaSelection 读
+        //（iOS 11+ / tvOS 11+ 可用），再按组取该组内的选中项。
+        if let group,
+           let selected = item.currentMediaSelection?.selectedMediaOption(in: group),
            let idx = group.options.firstIndex(where: { $0 === selected }) {
             audioTrackIndex = idx
             audioTrackName = selected.displayName.isEmpty ? "音轨 \(idx + 1)" : selected.displayName

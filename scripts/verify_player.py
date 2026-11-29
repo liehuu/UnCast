@@ -800,6 +800,14 @@ def main() -> int:
         c.check(re.search(r"firstIndex\(where:\s*\{\s*\$0\s*===\s*selected\s*\}\)",
                           rfa) is not None,
                 "默认轨用指针同一性反查下标（不用 == 值比较）")
+        # tripwire（CI run 46247604554 真实编译错回放）：
+        # AVMediaSelectionGroup 没有 selectedOption 成员，写成
+        # group.selectedOption 在本地门禁一个字都查不出来，只有
+        # xcodebuild 编译才炸。这里把「必须走 currentMediaSelection」
+        # 钉死，防止同一笔误再溜回源码。
+        c.check(".selectedOption(" not in rfa and "currentMediaSelection" in rfa,
+                "选中轨从 AVPlayerItem.currentMediaSelection 读"
+                "（AVMediaSelectionGroup 无 selectedOption 成员）")
     if laf:
         c.check("resetAudioTracks()" in laf,
                 "loadAndPlay 换片即复位音轨状态")
