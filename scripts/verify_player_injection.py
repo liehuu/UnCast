@@ -32,6 +32,7 @@ import subprocess
 import sys
 
 PLAYER = "UnCast/Views/PlayerView.swift"
+ENGINE = "UnCast/Player/PlaybackEngine.swift"
 VERIFY = "scripts/verify_player.py"
 PY = sys.executable
 
@@ -44,23 +45,26 @@ def run_verify() -> tuple[int, list[str]]:
 
 
 def with_patch(old: str, new: str, label: str, expect: str | tuple[str, ...],
-               results: list):
+               results: list, path: str = PLAYER):
     """改一处 → 跑校验 → 还原。
 
     expect 可以是多个候选关键字：一处破坏往往会让"上游"断言先失败
     （例如删掉整个分支后，报的是「分支不存在」而不是「分支内做了什么」
     —— 后者已无从判断）。
     只要命中其中任意一条，就证明门禁确实在盯着这个缺陷。
+
+    path 支持跨文件注入（v1.0.5 起引擎侧断言注入 PlaybackEngine.swift）。
+    每次注入都重新读盘做锚点预检，找不到会如实报「注入锚点未找到」。
     """
     keys = (expect,) if isinstance(expect, str) else expect
-    src = open(PLAYER, encoding="utf-8").read()
+    src = open(path, encoding="utf-8").read()
     if old not in src:
         results.append((label, False, f"注入锚点未找到: {old[:60]!r}"))
         return
     backup = src
     try:
         patched = src.replace(old, new, 1)
-        open(PLAYER, "w", encoding="utf-8", newline="\n").write(patched)
+        open(path, "w", encoding="utf-8", newline="\n").write(patched)
         rc, fails = run_verify()
         hit_key = next((k for k in keys if any(k in f for f in fails)), None)
         hit = rc != 0 and hit_key is not None
@@ -68,7 +72,7 @@ def with_patch(old: str, new: str, label: str, expect: str | tuple[str, ...],
                   else f"rc={rc}, 未命中预期（报出: {fails[:2]}）")
         results.append((label, hit, detail))
     finally:
-        open(PLAYER, "w", encoding="utf-8", newline="\n").write(backup)
+        open(path, "w", encoding="utf-8", newline="\n").write(backup)
 
 
 def main() -> int:
@@ -425,19 +429,10 @@ def main() -> int:
         "目标位置夹在 [0, duration] 内",
         results)
 
-    # C7: 按钮行的快进退回 engine.seek(by:)（与方向键行为不一致）
-    with_patch(
-        """            CircleButton(icon: "goforward.15", size: 26,
-                         focus: $focus, tag: .forward) {
-                seek(1)
-            }""",
-        """            CircleButton(icon: "goforward.15", size: 26,
-                         focus: $focus, tag: .forward) {
-                engine.seek(by: 15); showSeekHint(15); restartHide()
-            }""",
-        "C7 按钮行快进不走统一入口",
-        "按钮行的快退/快进也走 seek() 入口",
-        results)
+    # C7: v1.0.5 起 ±15 秒按钮已从按钮行移除，原「按钮行走统一入口」
+    #     断言改为「按钮行不得出现 ±15 图标」，等价的破坏注入见 D1。
+    #     （旧 C7 的锚点 goforward.15 已不在源码里，留着必然报
+    #      「注入锚点未找到」，属于坏测试。）
 
     # C8: 按钮态按上不回退（就是用户这次报的第一个问题）
     with_patch(
@@ -530,6 +525,237 @@ def main() -> int:
         "C15 下键收起无防护窗（同一次按键既展开又收起）",
         "下键收起带防重复派发窗口",
         results)
+
+    print("\n== D. 倍速 + 音轨（v1.0.5 新增）==")
+
+    # D1: ±15 秒按钮复活（用户已明确不要，盯住它不被加回来）。
+    #     锚点换倍速按钮的 icon —— 直接删按钮会让 CircleButton 计数
+    #     与 $focus 绑定数同时少 1，先引爆上游的「N 个按钮全部传入
+    #     $focus」，测不到目标断言。
+    with_patch(
+        """            CircleButton(title: engine.rateLabel, size: 18,
+                         focus: $focus, tag: .rate) {""",
+        """            CircleButton(icon: "gobackward.15", size: 26,
+                         focus: $focus, tag: .rate) {""",
+        "D1 ±15 秒按钮复活（用户要求移除的又回来了）",
+        "按钮行不得出现 ±15 秒快进/快退按钮",
+        results)
+
+    # D2: Control 枚举复活 forward（±15 的按钮枚举被留了后门）
+    with_patch(
+        """        case previous, playPause, next, rate, audioTrack, mute, info, close""",
+        """        case previous, playPause, next, rate, audioTrack, forward, mute, info, close""",
+        "D2 Control 枚举复活 forward",
+        "Control 枚举不含 rewind / forward",
+        results)
+
+    # D3: 倍速按钮不调引擎入口（点了没反应）
+    with_patch(
+        """                engine.cycleRate(); restartHide()""",
+        """                restartHide()""",
+        "D3 倍速按钮不调 cycleRate（点了没反应）",
+        "按钮行有倍速按钮且走 engine.cycleRate()",
+        results)
+
+    # D3b: 音轨按钮不调引擎入口
+    with_patch(
+        """                engine.cycleAudioTrack(); restartHide()""",
+        """                restartHide()""",
+        "D3b 音轨按钮不调 cycleAudioTrack（点了没反应）",
+        "按钮行有音轨按钮且走 engine.cycleAudioTrack()",
+        results)
+
+    # D4: 档位表缺 1.2（用户明确要求的四档少一档）
+    with_patch(
+        """    static let rateSteps: [Float] = [1.0, 1.2, 1.5, 2.0, 3.0]""",
+        """    static let rateSteps: [Float] = [1.0, 1.5, 2.0, 3.0]""",
+        "D4 倍速档位表缺 1.2",
+        "倍速档位表为 1.0 / 1.2 / 1.5 / 2.0 / 3.0",
+        results, path=ENGINE)
+
+    # D5: rateIndex 初值非 0（首映默认就是倍速）
+    with_patch(
+        """    private var rateIndex: Int = 0""",
+        """    private var rateIndex: Int = 2""",
+        "D5 rateIndex 初值非 0（首映默认倍速）",
+        "rateIndex 索引真源存在且初值 0",
+        results, path=ENGINE)
+
+    # D6: cycleRate 退回浮点相等反查（丢掉索引真源）
+    with_patch(
+        """        rateIndex = (rateIndex + 1) % Self.rateSteps.count
+        applyCurrentRate()""",
+        """        if let i = Self.rateSteps.firstIndex(of: playbackRate) {
+            rateIndex = (i + 1) % Self.rateSteps.count
+        }
+        applyCurrentRate()""",
+        "D6 cycleRate 退回浮点相等反查档位",
+        "cycleRate 用索引取模切下一档",
+        results, path=ENGINE)
+
+    # D7: applyCurrentRate 不写 player.rate（UI 显示倍速但播放不变速）
+    with_patch(
+        """        let rate = Self.rateSteps[rateIndex]
+        player.rate = rate
+        playbackRate = rate""",
+        """        let rate = Self.rateSteps[rateIndex]
+        playbackRate = rate""",
+        "D7 applyCurrentRate 不写 player.rate（显示骗人，播放不变）",
+        "applyCurrentRate 把当前档位写进 player.rate",
+        results, path=ENGINE)
+
+    # D8: play() 后不恢复倍速（暂停再播放掉回 1.0）
+    with_patch(
+        """            return
+        }
+        player.play()
+        applyCurrentRate()
+        state = .playing
+    }""",
+        """            return
+        }
+        player.play()
+        state = .playing
+    }""",
+        "D8 play() 后不恢复倍速（暂停再播掉速）",
+        "play() 后恢复倍速",
+        results, path=ENGINE)
+
+    # D9: loadAndPlay 后不恢复倍速（换片/连播掉速 —— 第二集永远原速）
+    with_patch(
+        """        player.replaceCurrentItem(with: playerItem)
+        player.play()
+        applyCurrentRate()
+        state = .playing
+    }""",
+        """        player.replaceCurrentItem(with: playerItem)
+        player.play()
+        state = .playing
+    }""",
+        "D9 换片不恢复倍速（连播第二集掉回原速）",
+        "loadAndPlay 后恢复倍速",
+        results, path=ENGINE)
+
+    # D10: 音频中断恢复后不恢复倍速
+    with_patch(
+        """                    self.player.play()
+                    self.applyCurrentRate()
+                    self.state = .playing""",
+        """                    self.player.play()
+                    self.state = .playing""",
+        "D10 音频中断恢复后不恢复倍速",
+        "音频中断恢复续播后恢复倍速",
+        results, path=ENGINE)
+
+    # D11: 单集循环重播后不恢复倍速
+    with_patch(
+        """        case .repeatOne:
+            seek(to: 0)
+            player.play()
+            applyCurrentRate()
+            state = .playing""",
+        """        case .repeatOne:
+            seek(to: 0)
+            player.play()
+            state = .playing""",
+        "D11 单集循环重播后不恢复倍速",
+        "单集循环重播后恢复倍速",
+        results, path=ENGINE)
+
+    # D12: cast 不复位（上一部 3X 直接带进下一部 —— 惊吓源）
+    with_patch(
+        """    func cast(url: URL, title: String? = nil) {
+        resetRateToNormal()
+        let item""",
+        """    func cast(url: URL, title: String? = nil) {
+        let item""",
+        "D12 cast(url:) 不复位倍速（上一部倍速带进下一部）",
+        "cast(url:) 新会话复位倍速",
+        results, path=ENGINE)
+
+    # D12b: castPlaylist 不复位
+    with_patch(
+        """        guard !items.isEmpty else { return }
+        resetRateToNormal()
+        playlist = items""",
+        """        guard !items.isEmpty else { return }
+        playlist = items""",
+        "D12b castPlaylist 不复位倍速",
+        "castPlaylist 新会话复位倍速",
+        results, path=ENGINE)
+
+    # D13: 音轨循环写死不回到第一条（最后一条之后按不动）
+    with_patch(
+        """        let idx = audioTrackIndex + 1 >= count ? 0 : audioTrackIndex + 1""",
+        """        let idx = min(audioTrackIndex + 1, count - 1)""",
+        "D13 音轨循环不回首条（最后一条后卡住）",
+        "音轨循环：越界回第一条",
+        results, path=ENGINE)
+
+    # D14: 音轨按 displayName 反查（空显示名的轨道选不中）
+    with_patch(
+        """        let option = group.options[idx]""",
+        """        let option = group.options.first(where: { $0.displayName == "\\u4e2d" }) ?? group.options[0]""",
+        "D14 音轨按 displayName 反查（不按索引）",
+        "按索引取音轨选项",
+        results, path=ENGINE)
+
+    # D15: 换片不复位音轨（旧片源的下标残留到新片源）
+    with_patch(
+        """        errorMessage = nil
+        resetAudioTracks()
+        state = .transitioning""",
+        """        errorMessage = nil
+        state = .transitioning""",
+        "D15 换片不复位音轨状态（旧片源下标残留）",
+        "loadAndPlay 换片即复位音轨状态",
+        results, path=ENGINE)
+
+    # D16: readyToPlay 不刷新音轨组（网络流永远显示"没有音轨"）
+    with_patch(
+        """                    // 此时才能从 asset 读出音轨组（网络流之前读是 nil），
+                    // 所以音轨列表在这里才刷新，不在 loadAndPlay 里读
+                    self.refreshAudioTracks()""",
+        """                    // 注入：不刷新音轨组""",
+        "D16 readyToPlay 不刷新音轨组（网络流读不出音轨）",
+        "readyToPlay 回调里刷新音轨组",
+        results, path=ENGINE)
+
+    # D17: 倍速按钮标题在 UI 里写死（不读引擎，切了档按钮不显示）
+    with_patch(
+        """            CircleButton(title: engine.rateLabel, size: 18,""",
+        """            CircleButton(title: "1.0X", size: 18,""",
+        "D17 倍速按钮标题写死（切档后按钮不更新）",
+        "倍速按钮标题读 engine.rateLabel",
+        results)
+
+    # D18: CircleButton 的 label 删掉 title 渲染分支（倍速按钮变空白）
+    with_patch(
+        """            if let title {
+                Text(title)
+                    .font(.system(size: size, weight: .bold, design: .rounded))
+                    .foregroundStyle(isFocused ? Color.black : Color.white)
+            } else if let icon {""",
+        """            if let icon {""",
+        "D18 CircleButton 不渲染 title（倍速按钮变空白）",
+        "CircleButton 的 label 真的渲染 title",
+        results)
+
+    # D19: 音轨下标初值改成 0（看似选中第一条，实为"未选"状态错）
+    with_patch(
+        """    @Published private(set) var audioTrackIndex: Int = -1""",
+        """    @Published private(set) var audioTrackIndex: Int = 0""",
+        "D19 audioTrackIndex 初值非 -1（默认轨语义丢失）",
+        "audioTrackIndex 初值 -1",
+        results, path=ENGINE)
+
+    # D20: playbackRate 初值非 1.0（与索引真源双真源且首映即倍速）
+    with_patch(
+        """    @Published private(set) var playbackRate: Float = 1.0""",
+        """    @Published private(set) var playbackRate: Float = 2.0""",
+        "D20 playbackRate 初值非 1.0",
+        "playbackRate 对外只读发布属性，初值 1.0",
+        results, path=ENGINE)
 
     print()
     ok = True

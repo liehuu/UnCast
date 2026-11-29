@@ -16,7 +16,9 @@ UnPlay 的开源替代实现。用 UPnP/DLNA 标准协议接收手机投屏，tv
 | 播放列表 | ✅ | 列表循环 / 单集循环 / 顺序 / 随机 |
 | GENA 事件推送 | ✅ | v1.0.3 补齐：`LastChange` + 真订阅 + 播完通知（见「播完能不能自动接下一集」） |
 | 预载下一集 | ✅ | `SetNextAVTransportURI` 只入队，不打断当前播放 |
-| 进度控制 | ✅ | 左右连按累进：15 秒 → 1 分钟 → 5 分钟 |
+| 进度控制 | ✅ | 左右连按累进：15 秒 → 1 分钟 → 5 分钟（遥控器方向键） |
+| 倍速播放 | ✅ | v1.0.5：1.2 / 1.5 / 2 / 3 倍速，按钮行一键循环切换 |
+| 音轨选择 | ✅ | v1.0.5：按钮行一键循环切换可用音轨（国语/英语/粤语/评论轨） |
 | 音量控制 | ✅ | RenderingControl SetVolume，界面同步 |
 | 检查器 | ✅ | 上滑呼出，显示状态/时长/分辨率/协议 |
 | HTTP 投屏 API | ✅ | 完全兼容 UnPlay 的 `POST /` 与 `GET /PlaybackEvent` |
@@ -64,6 +66,11 @@ https://github.com/liehuu/UnCast/releases/download/v1.0.3/UnCast-1.0.3.tipa
 
 **1.0.2 改的是遥控器手感**：按钮行按 ↑ 退回进度条；左右键连按累进
 （1 次 15 秒 → 2 次 1 分钟 → 3 次 5 分钟）。完整说明见下文「遥控器交互」。
+
+**1.0.5 新增倍速与音轨，并修设置页文字重叠**：播放器按钮行加倍速
+（1.2 / 1.5 / 2 / 3 倍速，一键循环）与音轨切换（一键循环可用音轨），
+±15 秒快进/快退按钮让位；修复「设置页文字与首页文字重叠」。详见下文
+「倍速与音轨（v1.0.5）」。
 
 > 直接从 1.0.0 覆盖安装即可，不需要先卸载 —— bundle id 未变，
 > 设置与播放记录都会保留。
@@ -325,8 +332,8 @@ if capturesKeys && !wasCapturing {
 
 ### 为什么这一版值得信
 
-`scripts/verify_player.py` 有 **80 条**断言，`scripts/verify_player_injection.py`
-逐条注入破坏（**34 项变异 + 1 项 plist 格式**），确认每条断言真的能失败。
+`scripts/verify_player.py` 有 **143 条**断言，`scripts/verify_player_injection.py`
+逐条注入破坏（**52 项变异 + 1 项 plist 格式**），确认每条断言真的能失败。
 其中 4 条是 v1.0.0 那批「假 PASS」的教训：
 
 | 变异 | 旧断言为什么抓不住 | 新判据 |
@@ -345,11 +352,64 @@ v1.0.2 加连按累进时又踩了同一类坑（**新写的断言自己就是�
 | 超时后不复位（C5） | 查 `rf"{var}\s*="`，注入的 `_ = seekStreak` 就能满足 | 精确匹配 `= 0\b` / `= nil\b` |
 | `onMoveCommand` 不判按钮态（C10） | —— 不是断言问题，是**注入锚点**打错：`guard level == .buttons else { return }` 在源码出现 2 次，`replace(…, 1)` 命中了 `onPlayPauseCommand` 那一处 | 锚点带上文 `.onMoveCommand { direction in\n` |
 
+v1.0.5 加倍速/音轨与修「设置页文字重叠」时又攒了三条（**新断言自己就是假 PASS**）：
+
+| 变异 | 现象 | 新判据 |
+|---|---|---|
+| 倍速按钮复活 ±15 图标 | 判据写成「controlButtons 里没有 `engine.seek(by: ±15)`」——按钮删了之后这条恒真 | 直接判「按钮行不得出现 `gobackward.15` / `goforward.15`」，并限定在 controlButtons 块内（hint 图标合法同名，不能误伤） |
+| 引擎侧锚点找错函数 | `body_of(eng, "itemStatusObservation")` 先命中**变量声明行**，块取到 `init()` 整段 —— 待查语句不在那里，假 FAIL | 锚点带赋值动作 `itemStatusObservation = playerItem.observe`；同一课 v20 的 `method_body` 也踩过 |
+| `var title: String?` 不给默认值 | 编译期就炸：倍速按钮不传 `icon`、音轨按钮不传 `title`，memberwise init 两缺 | 两个字段都给 `= nil` 默认值，注入 D18 盯住 label 真的渲染 title |
+
 教训收敛成一句：**判据要钉在「赋值 / 判断」这个动作上，不能钉在变量名上**。
 变量名在删除动作后往往还留在别处，子串照样命中，变异测试就成了装饰。
 
 一次 `python3 scripts/verify_player.py && python3 scripts/verify_player_injection.py`
 就能复现全部结论。
+
+### 倍速与音轨（v1.0.5）
+
+用户提出三件事，同一轮做完：加 1.2 / 1.5 / 2 / 3 倍速；按钮行的 ±15 秒
+快进/快退按钮「功能不用，可以去掉」，位置让出来；再加一个音轨选择功能。
+
+**倍速**（`PlaybackEngine.rateSteps` + `cycleRate()`）：
+
+- 档位表 `[1.0, 1.2, 1.5, 2.0, 3.0]`，**索引 `rateIndex` 是本真源**，
+  不用浮点相等反查档位（同一字面量两次编译出的 Float 虽相等，但依赖它太脆）。
+- 按钮行按钮显示当前倍速（`1.5X`），按一次切下一档，3.0X 之后回到 1.0X。
+- **每一处 `player.play()` 之后都必须 `applyCurrentRate()`** —— AVPlayer
+  在暂停、换 item、中断恢复后都会把 rate 打回默认，漏一处的症状是
+  「倍速莫名丢了」，且丢得随机（取决于上一次操作是暂停、换片还是中断）。
+  四处出口（`play()` / `loadAndPlay` / 中断续播 / 单集循环重播）都接了。
+- 新投屏会话（`cast` / `castPlaylist`）复位到原速：上一部开到 3X，
+  下一部不能一开口就是三倍速。同列表连播（SetNext / 播完自动接）保持倍速。
+
+**音轨**（`cycleAudioTrack()` + `refreshAudioTracks()`）：
+
+- 按钮行「音轨」按钮，按一次循环到下一条可用音轨。和倍速同一个交互
+  形状，不另建选择面板 —— 按钮行空间有限，音轨常见 2~4 条，循环反而快。
+- 换片（`loadAndPlay`）先复位音轨状态，**readyToPlay 之后**才从 asset
+  读 `mediaSelectionGroup(forMediaCharacteristic: .audible)` —— 网络流
+  在此之前读出 nil，等于「没有音轨」。
+- 没有多音轨的片源按了无变化；当前音轨名在检查器里可见。
+
+**±15 秒按钮移除**：按钮行不再有 `gobackward.15` / `goforward.15` 两个
+CircleButton，`Control` 枚举的 `.rewind` / `.forward` 一并删除。**遥控器
+左右键的连按累进 seek 保留**（那是另一条交互路径，`seekSteps` 档位表仍在
+`seek(_:)` 里单点定义）。门禁有一条判据专门盯住按钮行不许把 ±15 加回来。
+
+**顺手修的 bug：设置页文字与首页文字重叠**。用户报「点击设置后，出来的
+设置页面与进入应用的页面文字重叠」。根因不在文字，在**背景**：tvOS 的
+`List` / `NavigationView` 自带半透明背景，而设置页是 `fullScreenCover`
+弹出的，没有不透明遮罩 —— 首页的文字直接透出来。`LogView` 一直有
+`Color.black.ignoresSafeArea()` 兜底，`SettingsView` 漏了。修法是把
+不透明底层加回来，**且必须放在 `NavigationView` 之前** —— 放到它后面
+会把整页盖成纯黑，反而是另一种坏。门禁
+`scripts/verify_settings_bg.py` 6 条盯住：有不透明底层、顺序正确、
+不用 `Color.clear` 占位、`LogView` 同规、`HomeView` 的 `ignoresSafeArea`
+还在、入口仍是 `fullScreenCover`；反向注入
+`scripts/selftest_settings_bg_red.py` 6 项（删黑底 / 黑底挪后 /
+`Color.clear` 占位 / LogView 删 / HomeView 丢 ignoresSafeArea / 入口退回
+overlay）全部命中。
 
 ### 一条更深的教训：断言写错比代码写错更致命
 
@@ -427,7 +487,7 @@ tvOS 与 iOS 的格式不同：
 
 | 层 | 技术 | 说明 |
 |---|---|---|
-| 语言 | **Swift 5.9** | 全部业务代码，约 3,470 行 |
+| 语言 | **Swift 5.9** | 全部业务代码，约 4,770 行 |
 | UI | **SwiftUI** | 三个界面：`HomeView` / `PlayerView` / `SettingsView` |
 | 播放 | **AVFoundation**（`AVPlayer`） | tvOS 原生硬解，支持 HDR / Dolby Vision |
 | 网络 | **Network.framework**（`NWListener` / `NWConnection`） | HTTP 服务端与 SSDP socket，不用第三方库 |
@@ -488,7 +548,7 @@ DLNA 的 SSDP 发现依赖 **UDP 组播 239.255.255.250:1900**。tvOS 上要收�
 
 ## 各模块实现说明
 
-### 1. SSDP 发现（`SSDPResponder.swift`，378 行）
+### 1. SSDP 发现（`SSDPResponder.swift`，505 行）
 
 设备能被搜到的**唯一**入口。手机发 `M-SEARCH` 到组播地址，TV 必须在 1 秒内回
 单播 `200 OK`，带 `LOCATION` 指向自己的设备描述。
@@ -509,7 +569,7 @@ setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &group,
 - 回包要走**单播**（`sendto` 到对方源地址），不要图省事回组播。回组播会
   让同网段所有设备都收到重复响应，客户端可能因此把设备列入去重黑名单。
 
-### 2. HTTP 服务端（`HTTPServer.swift`，305 行）
+### 2. HTTP 服务端（`HTTPServer.swift`，308 行）
 
 用 `NWListener` 而不是 `GCDAsyncSocket`，因为它对 tvOS 的本地网络权限适配最好。
 手写了一个够用的 HTTP/1.1 解析器（不支持 chunked 请求体 —— DLNA 客户端不用）。
@@ -543,7 +603,7 @@ private func localName(_ raw: String) -> String {
 `SetAVTransportURI` 里的 `CurrentURIMetaData` 是 DIDL-Lite XML，标题藏在
 `<dc:title>` 里。这个字段经常被客户端做 HTML 实体转义，要还原。
 
-### 4. 设备/服务描述（`UPnPDescription.swift`，334 行）
+### 4. 设备/服务描述（`UPnPDescription.swift`，341 行）
 
 三个 SCPD（服务控制协议描述）是**静态 XML 字符串**。看起来该用文件，
 但嵌在代码里有两个好处：不会被 XcodeGen 漏拷进 bundle，也不用管路径。
@@ -551,9 +611,9 @@ private func localName(_ raw: String) -> String {
 设备描述里 `deviceType` 必须是 `urn:schemas-upnp-org:device:MediaRenderer:1`，
 `friendlyName` 就是手机上显示的名字（默认取 tvOS 设备名）。
 
-### 5. 播放引擎（`PlaybackEngine.swift`，456 行）
+### 5. 播放引擎（`PlaybackEngine.swift`，619 行）
 
-`AVPlayer` 的封装。三个设计决定：
+`AVPlayer` 的封装。四个设计决定：
 
 **线程契约**：类不标 `@MainActor`（tvOS 15 的并发检查会报一堆警告），
 但约定所有公开方法必须在主线程调用，KVO 回调统一派发回主线程再改
@@ -566,7 +626,13 @@ private func localName(_ raw: String) -> String {
 **中断恢复**：监听 `AVAudioSession.interruptionNotification`，被打断时记录
 「原本想播」，恢复时自动续播。这是拖地、接电话场景必需的。
 
-### 6. 播放器界面（`PlayerView.swift`，599 行）
+**倍速的状态真源是索引，不是浮点值**：`rateIndex` 是唯一真相来源，
+`playbackRate` 纯派生。且 `AVPlayer` 会在 `pause()` / `replaceCurrentItem` /
+`play()`（rate 打回默认）之后丢掉倍速 —— 所以每一处 `play()` 出口都必须
+显式 `applyCurrentRate()` 重写，四处出口（`play()` / `loadAndPlay` /
+中断续播 / 单集循环）一个不落。详见上文「倍速与音轨（v1.0.5）」。
+
+### 6. 播放器界面（`PlayerView.swift`，1077 行）
 
 三个 bug 的修复都在这，详见上文「遥控器交互」章节。架构上的关键决定：
 
@@ -585,7 +651,7 @@ private func localName(_ raw: String) -> String {
 未播放时显示：设备名、IP、端口、已接收投屏次数、播放列表、四个操作按钮。
 纯展示，没有业务逻辑。用透明度做呼吸动画而不是 `symbolEffect`（tvOS 15 不支持）。
 
-### 8. 设置（`SettingsView.swift`，262 行）
+### 8. 设置（`SettingsView.swift`，289 行）
 
 | 设置项 | 存储 | 默认 |
 |---|---|---|
@@ -826,8 +892,10 @@ UnCast/
 │   ├── check_tipa.py              # 产物门禁：平台/加密/签名/多播权限
 │   ├── check_icon.py              # 图标门禁：源资源 + 包内 Assets.car
 │   ├── check_tvos_api.py          # tvOS API 黑名单（编译前拦住 iOS 写法）
-│   ├── verify_player.py           # 播放器交互契约（80 项）
+│   ├── verify_player.py           # 播放器交互契约（143 项）
 │   ├── verify_player_injection.py # 变异测试：证明上面那些断言真会红
+│   ├── verify_settings_bg.py      # 设置页不透明底层（6 项，含顺序判据）
+│   ├── selftest_settings_bg_red.py # 上面那条的反向验证（6 项注入）
 │   ├── selftest_seek_streak.py     # 连按累进的行为级自测（复刻状态机跑按键序列）
 │   ├── selftest_icon_paths.py     # check_icon 两条代码路径都跑一遍
 │   ├── selftest_tipa.py           # check_tipa 的合成产物回归（不需要 Xcode）

@@ -5,7 +5,7 @@ import UIKit
 
 /// 播放器界面。
 ///
-/// ## 交互模型（v4：三级累进控制层）
+/// ## 交互模型（v4：三级累进控制层 + v1.0.5 倍速）
 ///
 /// 每一级只做一件事，按键含义不重叠：
 ///
@@ -14,6 +14,17 @@ import UIKit
 /// | `.hidden`（看片态） | 仅视频 | **下**：呼出进度条；**上**：无动作 | 快退/快进 15 秒 |
 /// | `.progress`（进度条态） | 进度条 + 时间 | **下**：展开按钮行；**上**：收起 | 快退/快进 15 秒 |
 /// | `.buttons`（按钮态） | 进度条 + 按钮行 | **下**：收起；**上**：交给焦点引擎 | 按钮间移动 |
+///
+/// ## v1.0.5：倍速、音轨与 ±15 秒按钮
+///
+/// 用户要求：① 加入 1.2 / 1.5 / 2 / 3 倍速播放，加在按钮行；
+/// ② 按钮行原有的 ±15 秒快进/快退按钮「功能不用，可以去掉」，
+/// 位置让给倍速按钮；③ 再加一个音轨选择功能（同一轮提出）。
+///
+/// - 倍速、音轨都走「按一次切一档」的循环按钮，和现有按钮交互同形，
+///   不另建选择面板（按钮行空间有限，音轨常见 2~4 条，循环反而快）。
+/// - 遥控器左右键的连按累进 seek 保留（那是另一条交互路径，
+///   `seekSteps` 的档位表仍在 `seek(_:)` 里单点定义）。
 ///
 /// ## v3 为什么"控制层一旦自动隐藏就再也调不出来"
 ///
@@ -49,8 +60,12 @@ struct PlayerView: View {
     // MARK: - 焦点（只用于按钮之间）
 
     /// 控制层按钮。`nil` == 焦点不在任何按钮上。
+    ///
+    /// v1.0.5：去掉 `.rewind` / `.forward`（按钮行的 ±15 秒按钮被移除，
+    /// 用户明确说该功能不用），原位换成 `.rate`（倍速）与
+    /// `.audioTrack`（音轨循环切换）。
     enum Control: Hashable {
-        case rewind, previous, playPause, next, forward, mute, info, close
+        case previous, playPause, next, rate, audioTrack, mute, info, close
     }
 
     @FocusState private var focus: Control?
@@ -516,14 +531,6 @@ struct PlayerView: View {
 
     private var controlButtons: some View {
         HStack(spacing: 26) {
-            CircleButton(icon: "gobackward.15", size: 26,
-                         focus: $focus, tag: .rewind) {
-                // 和遥控器左右键走同一个入口，连点按钮也能累进到 1 分钟 / 5 分钟。
-                // 不用 engine.seek(by: -15)：那是相对当前位置算，连点时上一次
-                // seek 还没落地会少跳（见 seekAnchor 的注释）。
-                seek(-1)
-            }
-
             CircleButton(icon: "backward.end.fill", size: 26,
                          focus: $focus, tag: .previous) {
                 engine.previous(); restartHide()
@@ -540,9 +547,21 @@ struct PlayerView: View {
                 engine.next(); restartHide()
             }
 
-            CircleButton(icon: "goforward.15", size: 26,
-                         focus: $focus, tag: .forward) {
-                seek(1)
+            // 倍速按钮（v1.0.5）：显示当前倍速，按一次切下一档
+            // （1.0 → 1.2 → 1.5 → 2.0 → 3.0 → 1.0）。
+            // 占的是原 ±15 秒快进/快退按钮的位置 —— 用户：那个功能不用。
+            // 遥控器左右键的 seek 不受影响，那是另一条交互路径。
+            CircleButton(title: engine.rateLabel, size: 18,
+                         focus: $focus, tag: .rate) {
+                engine.cycleRate(); restartHide()
+            }
+
+            // 音轨按钮（v1.0.5）：按一次循环到下一条可用音轨
+            // （国语/英语/粤语/评论轨……）。没有多音轨的片源按了无变化，
+            // 当前音轨名在检查器里可见。
+            CircleButton(icon: "music.note", size: 22,
+                         focus: $focus, tag: .audioTrack) {
+                engine.cycleAudioTrack(); restartHide()
             }
 
             Spacer()
@@ -677,6 +696,8 @@ struct PlayerView: View {
                 inspectorRow("当前时间", PlaybackEngine.formatTime(engine.currentTime))
                 inspectorRow("总时长", PlaybackEngine.formatTime(engine.duration))
                 inspectorRow("播放模式", modeLabel)
+                inspectorRow("播放倍速", engine.rateLabel)
+                inspectorRow("音轨", engine.audioTrackName)
                 inspectorRow("列表", "\(engine.currentIndex + 1) / \(engine.playlist.count)")
                 inspectorRow("音量", "\(engine.volumePercent)%")
 
@@ -833,8 +854,12 @@ extension PlayerView {
     ///
     /// 焦点**不**通过回调上报，而是直接绑到父视图的 `@FocusState` 枚举。
     /// 焦点引擎自己维护那份状态，结构上不存在"上报了 true 忘了上报 false"。
+    ///
+    /// v1.0.5：支持 `title` 文字按钮（倍速按钮显示 `1.5X` 这种档位文案），
+    /// SF Symbol 里没有直接表达数值档位的图标，用文字最直观。
     struct CircleButton: View {
-        let icon: String
+        var icon: String? = nil
+        var title: String? = nil
         let size: CGFloat
         var prominent: Bool = false
         let focus: FocusState<PlayerView.Control?>.Binding
@@ -845,9 +870,7 @@ extension PlayerView {
 
         var body: some View {
             Button(action: action) {
-                Image(systemName: icon)
-                    .font(.system(size: size, weight: .medium))
-                    .foregroundStyle(isFocused ? Color.black : Color.white)
+                label
                     .frame(width: prominent ? 84 : 60, height: prominent ? 84 : 60)
                     .background(
                         Circle().fill(isFocused ? Color.white : Color.white.opacity(0.16))
@@ -861,6 +884,22 @@ extension PlayerView {
             }
             .buttonStyle(.plain)
             .focused(focus, equals: tag)
+        }
+
+        /// 按钮内容：有 title 显示文字，否则显示 SF Symbol。
+        /// 共用的外观（frame/背景/描边/缩放）都在 body 里，
+        /// 这里只管"画什么"，两种形态不重复一遍外观代码。
+        @ViewBuilder
+        private var label: some View {
+            if let title {
+                Text(title)
+                    .font(.system(size: size, weight: .bold, design: .rounded))
+                    .foregroundStyle(isFocused ? Color.black : Color.white)
+            } else if let icon {
+                Image(systemName: icon)
+                    .font(.system(size: size, weight: .medium))
+                    .foregroundStyle(isFocused ? Color.black : Color.white)
+            }
         }
     }
 }

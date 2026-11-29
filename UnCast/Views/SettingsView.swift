@@ -14,7 +14,16 @@ struct SettingsView: View {
     @State private var showAddressAlert = false
 
     var body: some View {
-        NavigationView {
+        ZStack {
+            // 不透明底层：tvOS 的 List/NavigationView 自带半透明背景，
+            // fullScreenCover 也不额外加不透明遮罩 —— 缺这层会直接透出
+            // 背后的首页（2026-11-29 用户回报：设置页文字与首页文字
+            // 重叠）。LogView 一直有这层，设置页漏了。
+            // 顺序也关键：黑底必须**先于** NavigationView 画（ZStack
+            // 底层），挪到后面会把设置页整个盖成纯黑。
+            Color.black.ignoresSafeArea()
+
+            NavigationView {
             List {
                 // MARK: 设备信息
                 Section {
@@ -165,6 +174,7 @@ struct SettingsView: View {
             } message: {
                 Text("在手机或电脑浏览器打开：\nhttp://\(dlna.localIP):9030/")
             }
+        }
         }
     }
 

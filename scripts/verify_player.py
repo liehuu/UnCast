@@ -24,6 +24,17 @@ v3 更隐蔽：它把方向键处理挂在 SwiftUI 的 `onMoveCommand` 上，而
 3. **互斥**：按钮态必须关掉 `canBecomeFocused` 与 `capturesKeys`，
    否则全屏锚点会一直霸占焦点，按钮永远聚焦不上。
 
+## v1.0.5 的契约：倍速 + 音轨（第 8 段）
+
+1. 倍速档位表 `rateSteps` 与索引真源 `rateIndex` 在引擎里单点定义；
+   UI 只调 `cycleRate()`，不自己持有档位。
+2. **每一处 `player.play()` 之后都要 `applyCurrentRate()`** ——
+   AVPlayer 在暂停、换 item、中断恢复后都会把 rate 打回默认，
+   漏一处的症状是"倍速莫名丢了"，且丢得随机。
+3. 音轨循环切换：换片复位、readyToPlay 后刷新、按按钮切下一条。
+4. 按钮行不得再出现 ±15 秒快进/快退按钮（用户明确不要），
+   原位由倍速/音轨按钮占据。
+
 ## 断言的三段式要求
 
 每条断言都必须能**失败**。scripts/verify_player_injection.py 会逐条注入
@@ -40,6 +51,7 @@ import re
 import sys
 
 PLAYER = "UnCast/Views/PlayerView.swift"
+ENGINE = "UnCast/Player/PlaybackEngine.swift"
 
 
 def strip_comments(src: str) -> str:
@@ -246,7 +258,14 @@ def main() -> int:
         print(f"找不到 {PLAYER}")
         return 2
 
+    try:
+        eng_raw = open(ENGINE, encoding="utf-8").read()
+    except FileNotFoundError:
+        print(f"找不到 {ENGINE}")
+        return 2
+
     src = strip_comments(raw)
+    eng = strip_comments(eng_raw)
     c = Checker()
 
     # ─────────────────────────── 1. 焦点锚点（v4 核心）
@@ -451,11 +470,15 @@ def main() -> int:
                           timeout_fn) is not None,
                 "真正等待连按窗口时长后再复位")
 
-    # 按钮行的 ±15 按钮也要走同一入口，否则遥控器与按钮行为不一致
+    # v1.0.5：按钮行的 ±15 秒按钮已按用户要求移除（"功能不用，可以去
+    # 掉"），原位换成倍速与音轨按钮。这条判据防它被悄悄加回来 ——
+    # 注意 hint 图标（seekHintIcon）里也合法地使用 gobackward.15
+    # 表达"跳了一大段"，所以判据必须限定在 controlButtons 块内，
+    # 不能对全文查（否则误伤提示图标）。
     cb = body_of(src, "private var controlButtons")
     if cb:
-        c.check("engine.seek(by: -15)" not in cb and "engine.seek(by: 15)" not in cb,
-                "按钮行的快退/快进也走 seek() 入口（与方向键一致）")
+        c.check("gobackward.15" not in cb and "goforward.15" not in cb,
+                "按钮行不得出现 ±15 秒快进/快退按钮（已让位给倍速/音轨）")
 
     # ─────────────────────────── 3.6 按钮态的上键回退
     print("\n== 3.6 按钮行按上要退回进度条 ==")
@@ -636,6 +659,168 @@ def main() -> int:
     # v3 的 showControls 布尔量必须彻底消失，否则和 level 双真源
     c.check(re.search(r"\bshowControls\b", src) is None,
             "不再存在 showControls 布尔量（与 level 双真源）")
+
+    # ─────────────────────────── 8. 倍速 + 音轨（v1.0.5）
+    print("\n== 8. 倍速与音轨（v1.0.5 新增）==")
+
+    # ── 8a. Control 枚举：rewind/forward 已移除，rate/audioTrack 在列
+    ctrl = body_of(src, "enum Control")
+    c.check(bool(ctrl), "存在 Control 按钮枚举")
+    if ctrl:
+        c.check("rewind" not in ctrl and "forward" not in ctrl,
+                "Control 枚举不含 rewind / forward（±15 秒按钮已移除）")
+        c.check(re.search(r"\bcase\b[^\n]*\brate\b", ctrl) is not None,
+                "Control 枚举含倍速按钮 rate")
+        c.check(re.search(r"\bcase\b[^\n]*\baudioTrack\b", ctrl) is not None,
+                "Control 枚举含音轨按钮 audioTrack")
+
+    # ── 8b. CircleButton 要能渲染文字（倍速档位 "1.5X"）
+    # 判据钉两层：字段存在 + label 里真的渲染它。只查字段的话，
+    # 把 `if let title { Text(title) }` 分支删掉、字段留着，断言仍绿
+    # —— 按钮会变空白，属真缺陷（注入 D21 验证这条）。
+    cbtn = body_of(src, "struct CircleButton")
+    c.check(bool(cbtn), "CircleButton 存在")
+    if cbtn:
+        c.check(re.search(r"var\s+title\s*:\s*String\?\s*=\s*nil", cbtn) is not None,
+                "CircleButton 支持 title 文字按钮（倍速档位显示）")
+        c.check(re.search(r"if\s+let\s+title\s*\{", cbtn) is not None,
+                "CircleButton 的 label 真的渲染 title（不是只留个字段）")
+
+    # ── 8c. 按钮行两个新按钮都必须调引擎入口（UI 不自己持档位）
+    if cb:
+        c.check("tag: .rate" in cb and "engine.cycleRate()" in cb,
+                "按钮行有倍速按钮且走 engine.cycleRate()")
+        c.check("tag: .audioTrack" in cb and "engine.cycleAudioTrack()" in cb,
+                "按钮行有音轨按钮且走 engine.cycleAudioTrack()")
+        # 倍速按钮标题从引擎读，不能在 UI 里另算一份（双真源）
+        c.check("engine.rateLabel" in cb,
+                "倍速按钮标题读 engine.rateLabel（不在 UI 另算档位文案）")
+
+    # ── 8d. 检查器显示倍速与音轨（用户要能看到当前状态）
+    # 判据字符串从源码码点提取比对（历史教训：手打中文串会与产物不一致）
+    c.check('inspectorRow("\u64ad\u653e\u500d\u901f"' in src,
+            "检查器显示播放倍速")
+    c.check('inspectorRow("\u97f3\u8f68"' in src,
+            "检查器显示音轨")
+
+    # ── 8e. 引擎：倍速档位表与索引真源
+    m = re.search(r"rateSteps\s*(?::\s*\[Float\]\s*)?=\s*\[([^\]]+)\]", eng)
+    c.check(m is not None, "引擎存在倍速档位表 rateSteps")
+    if m:
+        vals = [v.strip() for v in m.group(1).split(",")]
+        c.check(vals == ["1.0", "1.2", "1.5", "2.0", "3.0"],
+                "倍速档位表为 1.0 / 1.2 / 1.5 / 2.0 / 3.0（用户要求四个+原速兜底）",
+                str(vals))
+    c.check(re.search(r"private\s+var\s+rateIndex\s*:\s*Int\s*=\s*0", eng) is not None,
+            "rateIndex 索引真源存在且初值 0（原速，首映不默认倍速）")
+    c.check(re.search(r"@Published\s+private\(set\)\s+var\s+playbackRate\s*:\s*Float\s*=\s*1\.0",
+                      eng) is not None,
+            "playbackRate 对外只读发布属性，初值 1.0")
+    c.check(re.search(r"var\s+rateLabel\s*:\s*String", eng) is not None,
+            "rateLabel 档位文案由引擎提供")
+
+    cyc = body_of(eng, "func cycleRate")
+    c.check(bool(cyc), "cycleRate 存在")
+    if cyc:
+        c.check(re.search(r"rateIndex\s*=\s*\(rateIndex\s*\+\s*1\)\s*%\s*Self\.rateSteps\.count",
+                          cyc) is not None,
+                "cycleRate 用索引取模切下一档（不依赖浮点相等反查）")
+
+    appr = body_of(eng, "func applyCurrentRate")
+    c.check(bool(appr), "applyCurrentRate 存在")
+    if appr:
+        c.check(re.search(r"player\.rate\s*=\s*rate", appr) is not None,
+                "applyCurrentRate 把当前档位写进 player.rate")
+        c.check(re.search(r"playbackRate\s*=\s*rate", appr) is not None,
+                "applyCurrentRate 同步发布读数 playbackRate")
+
+    # ── 8f. 引擎：每一处 play() 之后都要恢复倍速
+    # 漏一处的症状是"倍速莫名丢了"且丢得随机（取决于上次操作是
+    # 暂停 / 换片 / 中断）。三处真实路径 + 连播重播：
+    play_fn = body_of(eng, "func play()")
+    c.check(bool(play_fn), "play() 存在")
+    if play_fn:
+        c.check("applyCurrentRate()" in play_fn,
+                "play() 后恢复倍速（暂停再播放不掉速）")
+    laf = body_of(eng, "private func loadAndPlay")
+    c.check(bool(laf), "loadAndPlay 存在")
+    if laf:
+        c.check("applyCurrentRate()" in laf,
+                "loadAndPlay 后恢复倍速（换片/连播掉速）")
+    life = body_of(eng, "private func setupLifecycleHandling")
+    c.check(bool(life), "setupLifecycleHandling 存在")
+    if life:
+        c.check("self.applyCurrentRate()" in life,
+                "音频中断恢复续播后恢复倍速")
+    pbe = body_of(eng, "private func handlePlaybackEnd")
+    c.check(bool(pbe), "handlePlaybackEnd 存在")
+    if pbe:
+        rep_arm = case_arm(pbe, ".repeatOne")
+        c.check("applyCurrentRate()" in rep_arm,
+                "单集循环重播后恢复倍速")
+
+    # ── 8g. 引擎：新投屏会话复位到原速
+    cast_fn = body_of(eng, "func cast(url:")
+    c.check(bool(cast_fn), "cast(url:) 存在")
+    if cast_fn:
+        c.check("resetRateToNormal()" in cast_fn,
+                "cast(url:) 新会话复位倍速（上一部 3X 不带进下一部）")
+    cast_pl = body_of(eng, "func castPlaylist")
+    c.check(bool(cast_pl), "castPlaylist 存在")
+    if cast_pl:
+        c.check("resetRateToNormal()" in cast_pl,
+                "castPlaylist 新会话复位倍速")
+
+    # ── 8h. 引擎：音轨循环切换
+    cyc_a = body_of(eng, "func cycleAudioTrack")
+    c.check(bool(cyc_a), "cycleAudioTrack 存在")
+    if cyc_a:
+        c.check(re.search(r"guard\s+let\s+group\s*=\s*audioSelectionGroup.*"
+                          r"!group\.options\.isEmpty", cyc_a, re.S) is not None,
+                "cycleAudioTrack 先确认音轨组非空（无多音轨时按了无变化）")
+        c.check(re.search(r"let\s+idx\s*=\s*audioTrackIndex\s*\+\s*1\s*>=\s*count\s*\?"
+                          r"\s*0\s*:\s*audioTrackIndex\s*\+\s*1", cyc_a) is not None,
+                "音轨循环：越界回第一条（与倍速同形的循环档）")
+        c.check("select(option, in: group)" in cyc_a,
+                "用 AVMediaSelectionOption 选择音轨")
+        c.check("group.options[idx]" in cyc_a,
+                "按索引取音轨选项（不从 displayName 反查）")
+
+    rat = body_of(eng, "func resetAudioTracks")
+    c.check(bool(rat), "resetAudioTracks 存在")
+    if rat:
+        c.check("audioSelectionGroup = nil" in rat and "audioTrackIndex = -1" in rat,
+                "resetAudioTracks 清空组与下标（换片不带旧片源的轨）")
+
+    rfa = body_of(eng, "func refreshAudioTracks")
+    c.check(bool(rfa), "refreshAudioTracks 存在")
+    if rfa:
+        c.check("mediaSelectionGroup(forMediaCharacteristic: .audible)" in rfa,
+                "按音频特征取音轨组")
+        c.check(re.search(r"firstIndex\(where:\s*\{\s*\$0\s*===\s*selected\s*\}\)",
+                          rfa) is not None,
+                "默认轨用指针同一性反查下标（不用 == 值比较）")
+    if laf:
+        c.check("resetAudioTracks()" in laf,
+                "loadAndPlay 换片即复位音轨状态")
+    # 音轨组只能在 readyToPlay 之后刷：网络流 asset 在此之前读出 nil
+    # 锚点必须带 `= playerItem.observe`：变量声明行
+    # （private var itemStatusObservation: …）也含同名子串，用它当锚点
+    # 会取到 init() 的函数体，refreshAudioTracks 不在那里 → 假 FAIL。
+    ready_obs = body_of(eng, "itemStatusObservation = playerItem.observe")
+    c.check(bool(ready_obs), "itemStatusObservation 观察存在")
+    if ready_obs:
+        c.check("self.refreshAudioTracks()" in ready_obs,
+                "readyToPlay 回调里刷新音轨组（网络流之前读是 nil）")
+
+    # 音轨对外读数初值（首映 = 默认轨）
+    c.check(re.search(r"@Published\s+private\(set\)\s+var\s+audioTrackIndex\s*:\s*Int\s*=\s*-1",
+                      eng) is not None,
+            "audioTrackIndex 初值 -1（跟随片源默认轨）")
+    c.check(re.search(r"@Published\s+private\(set\)\s+var\s+audioTrackName\s*:\s*String\s*=\s*\"\\\u9ed8\\u8ba4\"|"
+                      r"@Published\s+private\(set\)\s+var\s+audioTrackName\s*:\s*String\s*=\s*\"默认\"",
+                      eng) is not None,
+            "audioTrackName 初值「默认」")
 
     return c.report("播放器交互契约")
 

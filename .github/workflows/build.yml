@@ -263,6 +263,10 @@ jobs:
           # 播完零通知），三处都不报错不崩溃，只在真连播时表现为「播完停住」。
           python3 scripts/verify_gena.py
           python3 scripts/selftest_gena_red.py
+          # 全屏页面不透明背景：设置页文字透出首页（用户 2026-11-29 回报）。
+          # tvOS 的 List/NavigationView 背景半透明，这缺陷编译运行都不报错。
+          python3 scripts/verify_settings_bg.py
+          python3 scripts/selftest_settings_bg_red.py
 
       - name: Gate 2 — 图标真的编进包了吗
         run: |

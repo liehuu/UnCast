@@ -72,6 +72,42 @@ final class PlaybackEngine: ObservableObject {
     /// 累计被忽略的远端 Stop 次数，界面可展示「已保护 N 次」
     private(set) var ignoredRemoteStopCount = 0
 
+    // MARK: - 倍速（v1.0.5 新增）
+
+    /// 倍速档位表：原速 + 用户要求的 1.2 / 1.5 / 2 / 3。
+    ///
+    /// **索引（rateIndex）是本真源**，`playbackRate` 是它的派生读数。
+    /// 不用浮点相等比较反查档位（同一字面量两次编译出的 Float 虽相等，
+    /// 但依赖它太脆，也拦不住"两个 1.2 写法不同"的退化）。
+    static let rateSteps: [Float] = [1.0, 1.2, 1.5, 2.0, 3.0]
+
+    /// 当前档位下标（0 = 原速）。切换倍速只改这个值。
+    private var rateIndex: Int = 0
+
+    /// 当前倍速（对外只读）。UI 的倍速按钮与检查器都读它。
+    @Published private(set) var playbackRate: Float = 1.0
+
+    /// 按钮上显示的倍速文案，如 `1.0X` / `1.5X`。
+    var rateLabel: String { String(format: "%.1fX", playbackRate) }
+
+    // MARK: - 音轨（v1.0.5 新增）
+
+    /// 可切换的音轨数量。0 = 当前片源没有多音轨，或还没 readyToPlay。
+    /// 网络流的 asset 要等 item ready 之后才读得出音轨组，
+    /// 所以它是异步刷新的，不是加载那一刻就有。
+    @Published private(set) var audioTrackCount: Int = 0
+
+    /// 当前音轨下标（-1 = 未显式选择，跟随片源默认轨）。
+    @Published private(set) var audioTrackIndex: Int = -1
+
+    /// 当前音轨显示名（检查器用）。默认轨或无名音轨给可读兜底。
+    @Published private(set) var audioTrackName: String = "默认"
+
+    /// 当前 item 的音轨组。私有持有：UI 不需要直接摸
+    /// AVMediaSelectionGroup（UIKit/AVFoundation 类型），计数与下标
+    /// 都是 Derived 后的值类型，避免 @Published 非 Sendable 告警。
+    private var audioSelectionGroup: AVMediaSelectionGroup?
+
     // MARK: - 内部
 
     private let player = AVPlayer()
@@ -141,6 +177,7 @@ final class PlaybackEngine: ObservableObject {
                 } catch { /* 忽略 */ }
                 if self.currentItem != nil {
                     self.player.play()
+                    self.applyCurrentRate()
                     self.state = .playing
                 }
                 self.shouldResumeAfterInterruption = false
@@ -154,6 +191,7 @@ final class PlaybackEngine: ObservableObject {
 
     /// 投屏入口：设置单个 URI 并立即播放
     func cast(url: URL, title: String? = nil) {
+        resetRateToNormal()
         let item = MediaItem(title: title ?? Self.guessTitle(from: url), url: url)
         playlist = [item]
         currentIndex = 0
@@ -163,6 +201,7 @@ final class PlaybackEngine: ObservableObject {
     /// 投屏播放列表
     func castPlaylist(_ items: [MediaItem], mode: PlayMode = .repeatAll, startAt index: Int = 0) {
         guard !items.isEmpty else { return }
+        resetRateToNormal()
         playlist = items
         playMode = mode
         currentIndex = min(max(0, index), items.count - 1)
@@ -194,6 +233,7 @@ final class PlaybackEngine: ObservableObject {
             return
         }
         player.play()
+        applyCurrentRate()
         state = .playing
     }
 
@@ -245,6 +285,94 @@ final class PlaybackEngine: ObservableObject {
         seek(to: target)
     }
 
+    // MARK: - 倍速 + 音轨
+
+    /// 切到下一档倍速（按钮用），循环：… → 3.0X → 1.0X。
+    ///
+    /// 走索引运算而不是 `firstIndex(of:)`：浮点相等反查档位太脆，
+    /// 且换档只要一条语句，不该依赖"当前值恰好能匹配表里某一格"。
+    func cycleRate() {
+        rateIndex = (rateIndex + 1) % Self.rateSteps.count
+        applyCurrentRate()
+    }
+
+    /// 切到下一条可用音轨（按钮用），循环：…最后一条 → 第一条。
+    ///
+    /// 和倍速同一个交互形状：按一下走一档，不弹选择面板 ——
+    /// 按钮行空间有限，音轨常见就 2~4 条（国语/英语/粤语/评论轨），
+    /// 循环比列表面板更快到达；没有多音轨时按了什么都不做。
+    func cycleAudioTrack() {
+        guard let group = audioSelectionGroup, !group.options.isEmpty else { return }
+        let count = group.options.count
+        let idx = audioTrackIndex + 1 >= count ? 0 : audioTrackIndex + 1
+        let option = group.options[idx]
+        player.currentItem?.select(option, in: group)
+        audioTrackIndex = idx
+        audioTrackName = option.displayName.isEmpty ? "音轨 \(idx + 1)" : option.displayName
+    }
+
+    /// 新投屏会话复位到原速。
+    ///
+    /// 为什么单独一个方法：`cast` / `castPlaylist` 是新会话入口，
+    /// 上一部片子用户开到 3X，下一部必须回到 1.0 —— 沿用旧倍速
+    /// 会让新片一开口就是 3 倍速，属于惊吓。只改索引与读数，
+    /// player 侧的 rate 由紧接着的 `loadAndPlay` 兜底写入。
+    private func resetRateToNormal() {
+        rateIndex = 0
+        playbackRate = 1.0
+    }
+
+    /// 把当前档位写到 AVPlayer 上。
+    ///
+    /// 时序要求（**必须**在所有 `player.play()` 之后调用）：
+    ///  1. `player.pause()` 会把 rate 归零 —— 从暂停恢复播放时，
+    ///     不重新写入倍速就会掉回 1.0 倍速；
+    ///  2. `player.replaceCurrentItem(with:)` 换片同样重置 rate ——
+    ///     连播下一集（SetNext / 播完自动接）不重写就回原速；
+    ///  3. `player.play()` 本身也按默认倍速起播。
+    /// 三处漏任何一处，症状都是「倍速莫名丢了」，且丢得随机
+    /// （取决于上一次操作是暂停、换片还是中断恢复）。
+    private func applyCurrentRate() {
+        let rate = Self.rateSteps[rateIndex]
+        player.rate = rate
+        playbackRate = rate
+    }
+
+    /// 换片时复位音轨状态。
+    ///
+    /// 为什么必须做：上一片源是粤语轨、这一片源可能只有一条普通话轨。
+    /// 不复位的话计数/下标还挂着上一个 asset 的数据，用户按「音轨」键
+    /// 会对着**新片源的空组**按旧下标选轨 —— 表现为按键失灵，或
+    /// 更糟：把新片源并不存在的轨道号选进去。
+    private func resetAudioTracks() {
+        audioSelectionGroup = nil
+        audioTrackCount = 0
+        audioTrackIndex = -1
+        audioTrackName = "默认"
+    }
+
+    /// 刷新当前 item 的音轨列表。**只在 readyToPlay 之后调用** ——
+    /// 网络流（本项目的 DLNA 场景全是 http URL）的 asset 在此之前
+    /// 读 `mediaSelectionGroup` 会得到 nil，等于"没有音轨"。
+    private func refreshAudioTracks() {
+        guard let item = player.currentItem else {
+            resetAudioTracks()
+            return
+        }
+        let group = item.asset.mediaSelectionGroup(forMediaCharacteristic: .audible)
+        audioSelectionGroup = group
+        audioTrackCount = group?.options.count ?? 0
+        // 默认跟随片源当前选中轨；片源没显式选过就停在 -1（"默认"）
+        if let group, let selected = group.selectedOption,
+           let idx = group.options.firstIndex(where: { $0 === selected }) {
+            audioTrackIndex = idx
+            audioTrackName = selected.displayName.isEmpty ? "音轨 \(idx + 1)" : selected.displayName
+        } else {
+            audioTrackIndex = -1
+            audioTrackName = "默认"
+        }
+    }
+
     func next() {
         guard !playlist.isEmpty else { return }
         let nextIndex = (currentIndex + 1) % playlist.count
@@ -289,6 +417,7 @@ final class PlaybackEngine: ObservableObject {
         currentTime = 0
         duration = 0
         errorMessage = nil
+        resetAudioTracks()
         state = .transitioning
 
         let asset = AVURLAsset(url: item.url, options: [
@@ -312,6 +441,9 @@ final class PlaybackEngine: ObservableObject {
                 case .readyToPlay:
                     if seconds.isFinite && seconds > 0 { self.duration = seconds }
                     self.errorMessage = nil
+                    // 此时才能从 asset 读出音轨组（网络流之前读是 nil），
+                    // 所以音轨列表在这里才刷新，不在 loadAndPlay 里读
+                    self.refreshAudioTracks()
                 case .failed:
                     self.errorMessage = errDesc
                     self.state = .stopped
@@ -334,6 +466,7 @@ final class PlaybackEngine: ObservableObject {
 
         player.replaceCurrentItem(with: playerItem)
         player.play()
+        applyCurrentRate()
         state = .playing
     }
 
@@ -375,6 +508,7 @@ final class PlaybackEngine: ObservableObject {
         case .repeatOne:
             seek(to: 0)
             player.play()
+            applyCurrentRate()
             state = .playing
         case .repeatAll:
             next()
