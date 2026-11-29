@@ -37,40 +37,41 @@ UnPlay 的开源替代实现。用 UPnP/DLNA 标准协议接收手机投屏，tv
 
 ### 已构建好的包
 
-仓库 `dist/UnCast-1.0.3.tipa` 就是可直接安装的成品（由 GitHub Actions 构建）。
+仓库 `dist/UnCast-1.0.5.tipa` 就是可直接安装的成品（由 GitHub Actions 构建，
+Release 资产已按 sha256 下载回验一致）。
 
 下载地址（Release 直链，Apple TV 上可直接用「文件」App 打开）：
 
 ```
-https://github.com/liehuu/UnCast/releases/download/v1.0.3/UnCast-1.0.3.tipa
+https://github.com/liehuu/UnCast/releases/download/v1.0.5/UnCast-1.0.5.tipa
 ```
 
 | 项 | 值 |
 |---|---|
-| 版本 | 1.0.3（build 4） |
-| 大小 | 3,690,119 字节（3.52 MB） |
-| sha256 | `ae83627237ea2acab08c2ad7c9911384f8a9a3e07320c31ca43605bfd7e51c7a` |
+| 版本 | 1.0.5（build 7，`com.uncast.tv`） |
+| 大小 | 3,702,339 字节（3.53 MB） |
+| sha256 | `46f7b92cc1b7ed961fab9a264a22f4bacae7f12ed20ccec23926aed19592aa36` |
 | 架构 | arm64 |
 | 平台 | tvOS（`LC_BUILD_VERSION.platform = 3`，minos 15.0） |
 | 加密 | 未加密（`cryptid = 0`） |
 | 签名 | ad-hoc（含 `LC_CODE_SIGNATURE`，dataSize > 0） |
 | 多播权限 | `com.apple.developer.networking.multicast = true` |
-| 主屏图标 | 内置，橘黄渐变主题（`Assets.car` 3.17 MB，9 条 rendition） |
-| 构建 | GitHub Actions run #44245481733（`49bdc31`），18 步全绿 |
+| 主屏图标 | 内置，橘黄渐变主题（`Assets.car` 3,168,027 字节，App Icon ×7 + Top Shelf Image ×2） |
+| 构建 | GitHub Actions run #46249957091（`a77db88`），18 步全绿 |
 
 上述指标是读 tipa 内二进制的原始字节实测得出，可用
 `python3 scripts/check_tipa.py <tipa>` 自行复现（16 项断言）。
+
+**1.0.5 新增倍速与音轨，并修设置页文字重叠**：播放器按钮行加倍速
+（1.2 / 1.5 / 2 / 3 倍速，一键循环）与音轨切换（一键循环可用音轨），
+±15 秒快进/快退按钮让位；修复「设置页文字与首页文字重叠」。详见下文
+「倍速与音轨（v1.0.5）」。
 
 **1.0.3 补的是连播链路**：GENA 事件订阅（手机端能收到「这集播完了」）、
 `SetNextAVTransportURI` 不再打断当前播放。详见下文「播完能不能自动接下一集」。
 
 **1.0.2 改的是遥控器手感**：按钮行按 ↑ 退回进度条；左右键连按累进
 （1 次 15 秒 → 2 次 1 分钟 → 3 次 5 分钟）。完整说明见下文「遥控器交互」。
-
-**1.0.5 新增倍速与音轨，并修设置页文字重叠**：播放器按钮行加倍速
-（1.2 / 1.5 / 2 / 3 倍速，一键循环）与音轨切换（一键循环可用音轨），
-±15 秒快进/快退按钮让位；修复「设置页文字与首页文字重叠」。详见下文
-「倍速与音轨（v1.0.5）」。
 
 > 直接从 1.0.0 覆盖安装即可，不需要先卸载 —— bundle id 未变，
 > 设置与播放记录都会保留。
